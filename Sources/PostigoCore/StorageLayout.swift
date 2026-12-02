@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 public struct StorageLayout: Equatable {
     public var root: URL
@@ -14,8 +15,26 @@ public struct StorageLayout: Equatable {
 
     public func ensureFolders() throws {
         let fm = FileManager.default
-        for url in [root, recordings, snapshots, temp] {
-            try fm.createDirectory(at: url, withIntermediateDirectories: true)
+        // A new root is private; never chmod an existing user-selected/shared root.
+        try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        for url in [recordings, snapshots, temp] {
+            try ensurePrivateFolder(url)
+        }
+    }
+
+    private func ensurePrivateFolder(_ url: URL) throws {
+        // Create privately from the outset, and repair folders made by older releases.
+        guard mkdir(url.path, 0o700) == 0 || errno == EEXIST else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: url.path])
+        }
+        // A descriptor avoids chmod following a symlink into somebody else's folder.
+        let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: url.path])
+        }
+        defer { close(fd) }
+        guard fchmod(fd, 0o700) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: url.path])
         }
     }
 

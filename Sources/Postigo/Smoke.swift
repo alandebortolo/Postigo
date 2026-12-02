@@ -21,7 +21,15 @@ enum Smoke {
             exit(1)
         }
 
+        let privateFolders = [layout.recordings, layout.snapshots, layout.temp].allSatisfy { folder in
+            let attributes = try? FileManager.default.attributesOfItem(atPath: folder.path)
+            let mode = (attributes?[.posixPermissions] as? NSNumber)?.intValue ?? 0
+            return mode & 0o777 == 0o700
+        }
+        check(privateFolders, "camera-folders-private")
+
         let prefs = Preferences(pin: "2580")
+
         check(prefs.sanitizedPIN == "2580", "pin")
         check(RecordingNamer.isProtected(fileName: "x_motion.mp4"), "namer-protected")
 
@@ -39,7 +47,28 @@ enum Smoke {
         for url in result.deleted { try? FileManager.default.removeItem(at: url) }
         check(!result.stillOverQuota || DiskQuota.scan(root: dir).contains { RecordingNamer.isProtected(fileName: $0.url.lastPathComponent) }, "quota")
 
+        do {
+            let fm = FileManager.default
+            let linkedRoot = dir.appendingPathComponent("linked-root", isDirectory: true)
+            let outside = dir.appendingPathComponent("outside", isDirectory: true)
+            try fm.createDirectory(at: linkedRoot, withIntermediateDirectories: true)
+            try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+            let external = outside.appendingPathComponent("2026-01-01T000000.mp4")
+            let original = Data([1, 2, 3])
+            try original.write(to: external)
+            for name in ["Recordings", "Snapshots", "Temp"] {
+                try fm.createSymbolicLink(at: linkedRoot.appendingPathComponent(name), withDestinationURL: outside)
+            }
+            let scanned = DiskQuota.scan(root: linkedRoot)
+            let cleanup = DiskQuota.enforce(files: scanned, quotaBytes: 0, maxAge: 0, warnPercent: 80)
+            for url in cleanup.deleted { try fm.removeItem(at: url) }
+            check(scanned.isEmpty && (try? Data(contentsOf: external)) == original, "quota-preserves-linked-external-files")
+        } catch {
+            check(false, "quota-preserves-linked-external-files: \(error)")
+        }
+
         let log = EventLog(root: dir)
+
         log.append(LogEvent(kind: .launched, detail: "smoke"))
         check(log.formatted().contains("launched"), "event-log")
 

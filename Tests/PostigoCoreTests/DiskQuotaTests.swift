@@ -94,7 +94,106 @@ final class DiskQuotaTests: XCTestCase {
         XCTAssertEqual(names, Set(ours.map(\.lastPathComponent)))
     }
 
+    func testRetentionNeverDeletesThroughLinkedSubfolders() throws {
+        let fm = FileManager.default
+        let sandbox = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: sandbox) }
+        let root = sandbox.appendingPathComponent("chosen", isDirectory: true)
+        let outside = sandbox.appendingPathComponent("outside", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        let fixture = outside.appendingPathComponent("2026-01-02T030405.mp4")
+        let original = Data("unrelated recording outside the chosen folder".utf8)
+        try original.write(to: fixture)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 0)], ofItemAtPath: fixture.path)
+        for name in ["Recordings", "Snapshots", "Temp"] {
+            let link = root.appendingPathComponent(name)
+            try fm.createSymbolicLink(at: link, withDestinationURL: outside)
+            let files = DiskQuota.scan(root: root)
+            XCTAssertTrue(files.isEmpty, "Must not scan linked \(name)")
+            let result = DiskQuota.enforce(files: files, quotaBytes: 0, maxAge: 1, warnPercent: 80)
+            // Exercise the deletion loop used by both the menu timer and recorder.
+            for url in result.deleted { try fm.removeItem(at: url) }
+            XCTAssertEqual(try? Data(contentsOf: fixture), original, "Must preserve external \(name) files")
+            try fm.removeItem(at: link)
+            // Restore only our disposable fixture so every folder is independently tested.
+            try original.write(to: fixture)
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 0)], ofItemAtPath: fixture.path)
+        }
+    }
+
+    func testUserChosenLinkedRootStillScansRealSubfolders() throws {
+        let fm = FileManager.default
+        let sandbox = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: sandbox) }
+        let actual = sandbox.appendingPathComponent("actual", isDirectory: true)
+        let layout = StorageLayout(root: actual)
+        try layout.ensureFolders()
+        let file = layout.recordings.appendingPathComponent("2026-01-02T030405.mp4")
+        try Data([1, 2, 3]).write(to: file)
+        let chosen = sandbox.appendingPathComponent("chosen")
+        try fm.createSymbolicLink(at: chosen, withDestinationURL: actual)
+        try StorageLayout(root: chosen).ensureFolders()
+        let files = DiskQuota.scan(root: chosen)
+        XCTAssertEqual(files.map(\.url.lastPathComponent), [file.lastPathComponent])
+        XCTAssertEqual(files.first?.bytes, 3)
+    }
+
+    func testRecordingFoldersArePrivateInsideSharedRoot() throws {
+        let fm = FileManager.default
+        let sandbox = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: sandbox) }
+        try fm.createDirectory(at: sandbox, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sandbox.path)
+        let layout = StorageLayout(root: sandbox)
+        try layout.ensureFolders()
+        for folder in [layout.recordings, layout.snapshots, layout.temp] {
+            let mode = try XCTUnwrap(fm.attributesOfItem(atPath: folder.path)[.posixPermissions] as? NSNumber).intValue
+            XCTAssertEqual(mode & 0o777, 0o700, "Private camera data: \(folder.lastPathComponent)")
+        }
+        let rootMode = try XCTUnwrap(fm.attributesOfItem(atPath: sandbox.path)[.posixPermissions] as? NSNumber).intValue
+        XCTAssertEqual(rootMode & 0o777, 0o755, "Do not change permissions of the user's shared root")
+    }
+
+    func testRecordingFoldersRepairPreviouslyPublicPermissions() throws {
+        let fm = FileManager.default
+        let sandbox = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: sandbox) }
+        let layout = StorageLayout(root: sandbox)
+        try layout.ensureFolders()
+        for folder in [layout.recordings, layout.snapshots, layout.temp] {
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        }
+        let existing = layout.recordings.appendingPathComponent("2026-01-02T030405.mp4")
+        try Data([1, 2, 3]).write(to: existing)
+        try layout.ensureFolders()
+        for folder in [layout.recordings, layout.snapshots, layout.temp] {
+            let mode = try XCTUnwrap(fm.attributesOfItem(atPath: folder.path)[.posixPermissions] as? NSNumber).intValue
+            XCTAssertEqual(mode & 0o777, 0o700)
+        }
+        XCTAssertEqual(try Data(contentsOf: existing), Data([1, 2, 3]))
+    }
+
+    func testPrivateFoldersRejectSymlinksWithoutChangingTheirTarget() throws {
+        let fm = FileManager.default
+        let sandbox = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: sandbox) }
+        let outside = sandbox.appendingPathComponent("outside", isDirectory: true)
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: outside.path)
+        for name in ["Recordings", "Snapshots", "Temp"] {
+            let root = sandbox.appendingPathComponent(name, isDirectory: true)
+            try fm.createDirectory(at: root, withIntermediateDirectories: true)
+            try fm.createSymbolicLink(at: root.appendingPathComponent(name), withDestinationURL: outside)
+            XCTAssertThrowsError(try StorageLayout(root: root).ensureFolders())
+            let mode = try XCTUnwrap(fm.attributesOfItem(atPath: outside.path)[.posixPermissions] as? NSNumber).intValue
+            XCTAssertEqual(mode & 0o777, 0o755, "Never chmod the target of a linked subfolder")
+        }
+    }
+
     func testWarnAtEightyPercent() {
+
+
         let files = [file("a.mp4", bytes: 81, age: 1, protected: false)]
         let result = DiskQuota.enforce(
             files: files,
